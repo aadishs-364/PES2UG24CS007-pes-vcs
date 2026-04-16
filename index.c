@@ -23,6 +23,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <time.h>
+
+// Forward declarations for functions from object.c
+int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out);
+int object_read(const ObjectID *id, ObjectType *type_out, void **data_out, size_t *len_out);
 
 // ─── PROVIDED ────────────────────────────────────────────────────────────────
 
@@ -135,10 +140,48 @@ int index_status(const Index *index) {
 //
 // Returns 0 on success, -1 on error.
 int index_load(Index *index) {
-    // TODO: Implement index loading
-    // (See Lab Appendix for logical steps)
-    (void)index;
-    return -1;
+    index->count = 0;
+
+    FILE *f = fopen(INDEX_FILE, "r");
+    if (!f) {
+        // File doesn't exist - this is OK, just return empty index
+        return 0;
+    }
+
+    char hex[HASH_HEX_SIZE + 1];
+    while (index->count < MAX_INDEX_ENTRIES) {
+        IndexEntry entry = {0};
+
+        // Parse: "<mode-octal> <64-char-hex-hash> <mtime-seconds> <size> <path>"
+        int rc = fscanf(f, "%o %64s %lu %u %511s",
+                        &entry.mode,
+                        hex,
+                        (unsigned long *)&entry.mtime_sec,
+                        &entry.size,
+                        entry.path);
+
+        if (rc == EOF) break;
+        if (rc != 5) {
+            fclose(f);
+            return -1; // Parse error
+        }
+
+        // Convert hex hash to binary ObjectID
+        if (hex_to_hash(hex, &entry.hash) < 0) {
+            fclose(f);
+            return -1;
+        }
+
+        index->entries[index->count++] = entry;
+    }
+
+    fclose(f);
+    return 0;
+}
+
+// Helper for qsort to sort index entries by path
+static int compare_index_entries(const void *a, const void *b) {
+    return strcmp(((const IndexEntry *)a)->path, ((const IndexEntry *)b)->path);
 }
 
 // Save the index to .pes/index atomically.
@@ -152,10 +195,67 @@ int index_load(Index *index) {
 //
 // Returns 0 on success, -1 on error.
 int index_save(const Index *index) {
-    // TODO: Implement atomic index saving
-    // (See Lab Appendix for logical steps)
-    (void)index;
-    return -1;
+    // Create a mutable copy for sorting
+    Index sorted_index = *index;
+    qsort(sorted_index.entries, sorted_index.count, sizeof(IndexEntry), compare_index_entries);
+
+    // Create temporary file in the same directory for atomic writes
+    char temp_path[512];
+    snprintf(temp_path, sizeof(temp_path), "%s_tmp_XXXXXX", INDEX_FILE);
+    
+    // mkstemp requires a writable template - we use a standard mktemp pattern
+    int temp_fd = mkstemp(temp_path);
+    if (temp_fd < 0) return -1;
+
+    FILE *f = fdopen(temp_fd, "w");
+    if (!f) {
+        close(temp_fd);
+        unlink(temp_path);
+        return -1;
+    }
+
+    // Write each entry as: mode hex mtime size path
+    char hex[HASH_HEX_SIZE + 1];
+    for (int i = 0; i < sorted_index.count; i++) {
+        const IndexEntry *entry = &sorted_index.entries[i];
+        hash_to_hex(&entry->hash, hex);
+
+        if (fprintf(f, "%o %s %lu %u %s\n",
+                    entry->mode,
+                    hex,
+                    (unsigned long)entry->mtime_sec,
+                    entry->size,
+                    entry->path) < 0) {
+            fclose(f);
+            unlink(temp_path);
+            return -1;
+        }
+    }
+
+    // Flush userspace buffer
+    if (fflush(f) < 0) {
+        fclose(f);
+        unlink(temp_path);
+        return -1;
+    }
+
+    // fsync to ensure data reaches disk
+    int fd = fileno(f);
+    if (fsync(fd) < 0) {
+        fclose(f);
+        unlink(temp_path);
+        return -1;
+    }
+
+    fclose(f);
+
+    // Atomic rename
+    if (rename(temp_path, INDEX_FILE) < 0) {
+        unlink(temp_path);
+        return -1;
+    }
+
+    return 0;
 }
 
 // Stage a file for the next commit.
@@ -168,8 +268,74 @@ int index_save(const Index *index) {
 //
 // Returns 0 on success, -1 on error.
 int index_add(Index *index, const char *path) {
-    // TODO: Implement file staging
-    // (See Lab Appendix for logical steps)
-    (void)index; (void)path;
-    return -1;
+    // Read the file from working directory
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "error: could not open '%s'\n", path);
+        return -1;
+    }
+
+    // Read file contents into buffer
+    // First, determine size
+    fseek(f, 0, SEEK_END);
+    long file_size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+
+    if (file_size < 0) {
+        fclose(f);
+        return -1;
+    }
+
+    unsigned char *file_data = (unsigned char *)malloc(file_size);
+    if (!file_data) {
+        fclose(f);
+        return -1;
+    }
+
+    size_t read_size = fread(file_data, 1, file_size, f);
+    fclose(f);
+
+    if (read_size != (size_t)file_size) {
+        free(file_data);
+        return -1;
+    }
+
+    // Write blob to object store and get its hash
+    ObjectID blob_id;
+    if (object_write(OBJ_BLOB, file_data, file_size, &blob_id) < 0) {
+        free(file_data);
+        return -1;
+    }
+
+    free(file_data);
+
+    // Get file metadata for index entry
+    struct stat st;
+    if (lstat(path, &st) < 0) {
+        return -1;
+    }
+
+    // Get file mode (permissions)
+    uint32_t mode = 0100644; // Default: regular file
+    if (st.st_mode & S_IXUSR) {
+        mode = 0100755; // Executable
+    }
+
+    // Find or create index entry
+    IndexEntry *entry = index_find(index, path);
+    if (!entry) {
+        // Add new entry
+        if (index->count >= MAX_INDEX_ENTRIES) return -1;
+        entry = &index->entries[index->count++];
+        strcpy(entry->path, path);
+    }
+
+    // Update entry with current values
+    entry->mode = mode;
+    entry->hash = blob_id;
+    entry->mtime_sec = st.st_mtime;
+    entry->size = st.st_size;
+
+    // Save the updated index
+    return index_save(index);
 }
