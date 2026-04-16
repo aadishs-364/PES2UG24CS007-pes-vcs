@@ -195,29 +195,35 @@ static int compare_index_entries(const void *a, const void *b) {
 //
 // Returns 0 on success, -1 on error.
 int index_save(const Index *index) {
-    // Create a mutable copy for sorting
-    Index sorted_index = *index;
-    qsort(sorted_index.entries, sorted_index.count, sizeof(IndexEntry), compare_index_entries);
+    // Allocate a heap copy to avoid stack overflow from copying 5.6 MB Index
+    Index *sorted_index = (Index *)malloc(sizeof(Index));
+    if (!sorted_index) return -1;
+    
+    memcpy(sorted_index, index, sizeof(Index));
+    qsort(sorted_index->entries, sorted_index->count, sizeof(IndexEntry), compare_index_entries);
 
-    // Create temporary file in the same directory for atomic writes
+    // Create temporary file
     char temp_path[512];
     snprintf(temp_path, sizeof(temp_path), "%s_tmp_XXXXXX", INDEX_FILE);
     
-    // mkstemp requires a writable template - we use a standard mktemp pattern
     int temp_fd = mkstemp(temp_path);
-    if (temp_fd < 0) return -1;
+    if (temp_fd < 0) {
+        free(sorted_index);
+        return -1;
+    }
 
     FILE *f = fdopen(temp_fd, "w");
     if (!f) {
         close(temp_fd);
         unlink(temp_path);
+        free(sorted_index);
         return -1;
     }
 
     // Write each entry as: mode hex mtime size path
     char hex[HASH_HEX_SIZE + 1];
-    for (int i = 0; i < sorted_index.count; i++) {
-        const IndexEntry *entry = &sorted_index.entries[i];
+    for (int i = 0; i < sorted_index->count; i++) {
+        const IndexEntry *entry = &sorted_index->entries[i];
         hash_to_hex(&entry->hash, hex);
 
         if (fprintf(f, "%o %s %lu %u %s\n",
@@ -228,6 +234,7 @@ int index_save(const Index *index) {
                     entry->path) < 0) {
             fclose(f);
             unlink(temp_path);
+            free(sorted_index);
             return -1;
         }
     }
@@ -236,6 +243,7 @@ int index_save(const Index *index) {
     if (fflush(f) < 0) {
         fclose(f);
         unlink(temp_path);
+        free(sorted_index);
         return -1;
     }
 
@@ -244,13 +252,17 @@ int index_save(const Index *index) {
     if (fsync(fd) < 0) {
         fclose(f);
         unlink(temp_path);
+        free(sorted_index);
         return -1;
     }
 
     fclose(f);
 
     // Atomic rename
-    if (rename(temp_path, INDEX_FILE) < 0) {
+    int result = rename(temp_path, INDEX_FILE);
+    free(sorted_index);
+    
+    if (result < 0) {
         unlink(temp_path);
         return -1;
     }

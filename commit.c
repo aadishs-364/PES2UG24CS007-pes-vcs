@@ -194,8 +194,58 @@ int head_update(const ObjectID *new_commit) {
 //
 // Returns 0 on success, -1 on error.
 int commit_create(const char *message, ObjectID *commit_id_out) {
-    // TODO: Implement commit creation
-    // (See Lab Appendix for logical steps)
-    (void)message; (void)commit_id_out;
-    return -1;
+    // Step 1: Build tree from the current index
+    ObjectID tree_id;
+    if (tree_from_index(&tree_id) < 0) {
+        return -1;
+    }
+
+    // Step 2: Try to read current HEAD as parent
+    ObjectID parent_id;
+    int has_parent = 0;
+    if (head_read(&parent_id) == 0) {
+        has_parent = 1;
+    }
+
+    // Step 3: Create commit object
+    Commit commit = {0};
+    commit.tree = tree_id;
+    commit.has_parent = has_parent;
+    if (has_parent) {
+        commit.parent = parent_id;
+    }
+
+    // Step 4: Get author and timestamp
+    snprintf(commit.author, sizeof(commit.author), "%s", pes_author());
+    commit.timestamp = (uint64_t)time(NULL);
+
+    // Step 5: Copy message
+    snprintf(commit.message, sizeof(commit.message), "%s", message);
+
+    // Step 6: Serialize commit
+    void *commit_data;
+    size_t commit_len;
+    if (commit_serialize(&commit, &commit_data, &commit_len) < 0) {
+        return -1;
+    }
+
+    // Step 7: Write commit to object store
+    ObjectID new_commit_id;
+    int rc = object_write(OBJ_COMMIT, commit_data, commit_len, &new_commit_id);
+    free(commit_data);
+    if (rc < 0) {
+        return -1;
+    }
+
+    // Step 8: Update HEAD to point to the new commit
+    if (head_update(&new_commit_id) < 0) {
+        return -1;
+    }
+
+    // Return the commit ID
+    if (commit_id_out) {
+        *commit_id_out = new_commit_id;
+    }
+
+    return 0;
 }
