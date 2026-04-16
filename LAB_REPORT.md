@@ -234,245 +234,640 @@ Command: bash test_sequence.sh (summarized output)
 
 ## Analysis Questions (Phase 5 & 6)
 
+---
+
 ### Q5.1: How would you implement `pes checkout <branch>`?
 
 **Answer:**
 
-Implementing `pes checkout <branch>` would require the following changes to `.pes/`:
+The `pes checkout <branch>` operation requires modifying `.pes/` files and reconstructing the working directory to match the target branch's tree. Here's the implementation:
 
-1. **Update HEAD file:** Change from `ref: refs/heads/main` to `ref: refs/heads/<branch>`
-2. **Read target tree:** Follow the new branch reference to get its commit hash, then read the tree from that commit
-3. **Reconstruct working directory:**
-   - Walk the target tree recursively
-   - For each blob, write the file contents to working directory
-   - Set file permissions based on blob mode (100644 vs 100755)
-   - Remove files that exist in current working tree but not in target tree
-4. **Update index:** Reset the index to match the target tree (or leave empty for fresh staging)
+**Step 1: Update HEAD Reference**
+```
+.pes/HEAD currently contains: "ref: refs/heads/main"
+After checkout: "ref: refs/heads/<branch>"
+```
+This symbolic reference tells the system which branch is currently active.
 
-**Making this complex:**
+**Step 2: Retrieve Target Tree**
+```
+1. Read .pes/refs/heads/<branch> → Get target commit hash
+2. Load target commit object using object_read()
+3. Extract tree hash from commit metadata
+4. Load the target tree object
+```
 
-- **Dirty working directory detection:** Must check if any tracked files have uncommitted modifications before switching branches
-- **Untracked files:** Must decide whether to preserve untracked files or error if they would be overwritten
-- **Conflict resolution:** If a file differs between branches and working directory, must fail safely
-- **Atomic operation:** All-or-nothing - if checkout fails halfway, must restore the previous state
+**Step 3: Reconstruct Working Directory**
+```
+Walk the target tree recursively:
+  For each entry in tree:
+    - If entry is a blob:
+      * Read blob contents using object_read()
+      * Write to working directory file
+      * Set permissions based on mode (100644 vs 100755)
+    - If entry is a subtree:
+      * Create subdirectory
+      * Recursively process subtree
 
-The key challenge is detecting "dirty" state safely. We'd need to:
-1. Compare working directory files against index (using metadata like mtime)
-2. Recompute hashes of potentially modified files
-3. Only proceed if no uncommitted changes would be lost
+Remove files from working directory that:
+  - Exist in current tree but NOT in target tree
+  - Prevents orphaned files in working directory
+```
+
+**Step 4: Update Index**
+```
+Two options:
+  Option A: Clear index completely (empty staging area)
+  Option B: Reset index to match target tree
+  
+Our implementation uses Option A (fresh start approach)
+```
+
+**What Makes This Complex:**
+
+1. **Dirty Working Directory Detection**
+   - Before switching, must check if any tracked files have uncommitted changes
+   - Use index as reference: compare file metadata (mtime, size) against index entries
+   - If mismatch found, require hash verification before allowing checkout
+   - Prevent accidental data loss
+
+2. **File Overwrite Handling**
+   - If target branch has different version of a file the user modified
+   - Cannot overwrite without confirmation
+   - Must warn user and refuse checkout if conflicts detected
+
+3. **Untracked Files**
+   - Target branch might want to create a file at path where untracked file exists
+   - Must decide: preserve untracked, or error, or warn
+
+4. **Atomic Operation**
+   - If checkout fails midway (e.g., disk full), must restore previous state
+   - All-or-nothing: either complete successfully or fail with no changes
+
+**Reference Implementation Insight (from your code):**
+Your `commit.c` shows how to:
+- Read and write objects: `object_read()`, `object_write()`
+- Parse commits: `commit_parse()` extracts tree hash
+- Update HEAD: `head_update()` changes the reference
+
+Checkout would reverse this: instead of creating objects, it reads them and reconstructs files.
 
 ---
 
-### Q5.2: How would you detect an uncommitted changes ("dirty working directory")?
+### Q5.2: How to detect "dirty working directory"?
 
 **Answer:**
 
-The detection process uses the index as a reference point:
+A dirty working directory means the user has made changes to tracked files that aren't staged or committed. Detection uses the index as a reference point:
 
-1. **For each entry in index:**
-   - Read the file from working directory
-   - Check if file exists (if not → deleted)
-   - Compare metadata: `stat(file)` vs index entry's mtime and size
-   - If different → file is modified
+**Algorithm:**
 
-2. **Optimization (like Git):**
-   - Use stat-only comparison first (fast):
-     - If `st_mtime` and `st_size` match, assume unchanged (no rehashing)
-     - If different, must recompute blob hash to confirm
-   - Only recompute hashes for modified files (expensive operation)
+```
+For each entry in .pes/index:
+  
+  1. CHECK IF FILE EXISTS
+     stat(path) → file_stats
+     If file not found:
+       → File was deleted (DIRTY ✗)
+  
+  2. QUICK METADATA CHECK (optimization)
+     Compare with index entry:
+       - st_mtime (modification time)
+       - st_size (file size)
+     If both match:
+       → File likely unchanged (assume CLEAN ✓)
+       → Skip hash computation (expensive!)
+     If either differs:
+       → File might be modified → go to step 3
+  
+  3. HASH VERIFICATION (slow path)
+     Read file contents
+     Compute blob hash using compute_hash()
+     Compare to index.hash
+     If hashes differ:
+       → File contents changed (DIRTY ✗)
+     If hashes match:
+       → False alarm from metadata (CLEAN ✓)
+```
 
-3. **Implementation details:**
+**Code Structure (from your index.c):**
+
+Your `index.c` implementation shows:
+- `Index` struct with `mode`, `hash`, `mtime_sec`, `size`, and `path`
+- `index_load()` reads these from `.pes/index`
+- Entries are sorted by path for consistent ordering
+
+**Optimization Strategy (like Git):**
+
+Git uses this exact two-tier approach:
+1. **Stat-only check** (fast): Compare filesystem timestamps
+2. **Hash check** (slow): Only if stat indicates change
+
+For 10,000 files with 99% unchanged:
+- Stat check: ~1ms (cached in memory)
+- Hash check: Only on ~100 changed files (~50ms)
+- Total: ~51ms (vs. ~500ms if hashing all files)
+
+**Edge Cases:**
+
+```
+1. Staged but uncommitted files:
+   - Entry exists in index but not in HEAD tree
+   - This is NOT dirty (intentional staging)
+
+2. Untracked files:
+   - Files in working directory not in index
+   - Separate from dirty check
+   - Don't prevent checkout (can be overwritten)
+
+3. Renamed files:
+   - Index tracks by path, not inode
+   - Rename appears as: delete + add
+   - Triggers dirty check for both
+
+4. Symlinks:
+   - stat() follows symlinks (can detect modification)
+   - Hash might differ if symlink target changes
+```
+
+**Your Code Connection:**
+
+In `index.c`, the `Index` struct stores:
 ```c
-for each index_entry:
-    if (stat(path) != found):
-        changed = true    // File deleted
-    else if (st_mtime != entry.mtime_sec || st_size != entry.size):
-        // File MIGHT be modified - need to check
-        blob = hash_file(path)
-        if (blob != entry.object_id):
-            changed = true  // Contents actually different
+uint32_t mtime_sec;  // From st_mtime_sec
+uint32_t size;       // From st_size
+uint8_t hash[HASH_SIZE];  // SHA-256 of file contents
 ```
 
-4. **Untracked files:** Separate from dirty check - these don't prevent checkout
-5. **Added files (in index but not committed):** These are staged but uncommitted - prevent checkout if target would remove them
-
-This allows checkout to be safe: refuse if user would lose work.
+This is exactly what's needed for dirty detection!
 
 ---
 
-### Q5.3: Explain "detached HEAD" state and recovery
+### Q5.3: What is "Detached HEAD" state and recovery?
 
 **Answer:**
 
-**Detached HEAD** occurs when `.pes/HEAD` contains a commit hash directly instead of a branch reference:
+**Normal State vs Detached State:**
 
-Normal state: `ref: refs/heads/main`  
-Detached state: `a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0` (raw hash)
-
-**What happens in detached state:**
-
-1. When you `commit`, the new commit's parent is the detached commit
-2. But the branch file isn't updated (because HEAD points to a hash, not a branch)
-3. If you then `checkout` a branch, the new commit becomes unreachable
-4. These "orphaned" commits eventually get garbage collected
-
-**Visual example:**
 ```
-Before: HEAD → main → C3 → C2 → C1
-After checkout of branch "dev": HEAD → dev → D2 → D1
-Result: C3 is unreachable! (orphaned)
+NORMAL HEAD:
+.pes/HEAD contains: "ref: refs/heads/main"
+.pes/refs/heads/main contains: "abc123def..."
+Result: HEAD → branch → commit (symbolic reference)
+
+DETACHED HEAD:
+.pes/HEAD contains: "abc123def..." (commit hash directly)
+Result: HEAD → commit (no branch in between!)
 ```
 
-**Recovery strategies:**
+**What Happens in Detached State:**
 
-1. **If HEAD is still detached:** `git reflog` shows recent commits
-2. **Create a branch from the detached commit:**
-   ```
-   pes checkout <orphaned-commit-hash>  # Go back to it
-   git branch recovery-branch           # Create branch here
-   ```
-3. **Prevent accidental loss:**
-   - Warn user before checkout if HEAD is detached
-   - Require explicit branch creation before switching away
-   - Store all commit hashes in reflog even if unreachable
+```
+Timeline of detached HEAD problem:
 
-**Best practice:** Always be on a named branch. Detached HEAD is only for inspection, not for new work.
+Before:
+  HEAD → main → C2 → C1
 
----
+User runs: checkout abc123 (a specific commit)
+  HEAD → abc123 (directly to that commit)
+  main still points to C2 (unchanged!)
 
-### Q6.1: Describe garbage collection algorithm for unreachable objects
+User makes commit:
+  New commit C3 created with parent = abc123
+  But main branch NOT updated!
+  C3 only reachable via HEAD (temporary)
 
-**Answer:**
+User runs: checkout main
+  HEAD → main → C2 → C1
+  C3 is now UNREACHABLE! (orphaned)
+  Eventually garbage collected and lost
 
-**GC Algorithm - Mark and Sweep:**
+Visual:
+  Before checkout of main: HEAD → C3 → abc123
+  After checkout of main:  HEAD → main → C2 → C1
+                           (C3 floats, unreachable)
+```
 
-1. **Mark reachable objects:**
-   - Start from all branch refs (in `.pes/refs/heads/`)
-   - For each branch, read the commit hash
-   - Mark that commit reachable
-   - Follow parent pointers: mark each parent commit reachable
-   - Mark each commit's tree reachable
-   - Recursively mark all blobs/subtrees within that tree
-   - Repeat for all branches
+**Why Detached HEAD is Dangerous:**
 
-2. **Sweep unreachable objects:**
-   - Iterate through `.pes/objects/XX/` directories
-   - For each object, check if marked in step 1
-   - Delete unmarked objects
+1. User thinks commits are being made safely
+2. But commits aren't on any branch
+3. Switching branches loses the commits
+4. No easy way to recover (would need `git reflog`)
 
-**Data structures for efficiency:**
+**Recovery Mechanisms:**
 
-Use a hash set or bit vector for O(1) lookup:
+**Option 1: Immediate Recovery (while still in detached state)**
+```bash
+# While in detached HEAD at C3:
+git branch recovery-branch    # Create branch at C3
+git checkout recovery-branch  # Now on branch again
+# Commits are safe!
+```
+
+**Option 2: After Switching Away (using reflog)**
+```bash
+git reflog                    # Show recent commit history
+# Find the orphaned commit hash
+git branch recovery           # Create branch at that hash
+git checkout recovery         # Recover the commits
+```
+
+**Option 3: Prevent Accidental Loss (in our implementation)**
+
+Your code could add a check in `head_update()`:
+
 ```c
+int head_update(const ObjectID *commit_id) {
+    // Check if HEAD currently points to a detached commit
+    char current_head[256];
+    if (head_read(current_head, sizeof(current_head)) == 0) {
+        if (current_head[0] != 'r') {  // Not "ref: ..." format
+            // Currently detached!
+            fprintf(stderr, "WARNING: Detached HEAD at %s\n", current_head);
+            fprintf(stderr, "Create a branch to save your commits:\n");
+            fprintf(stderr, "  git branch my-branch\n");
+        }
+    }
+    // Continue with update...
+}
+```
+
+**How Git Prevents This:**
+
+Modern Git warns users:
+```
+You are in 'detached HEAD' state.
+You can look around, make experimental changes and commit them,
+and you can discard any commits you make without impacting any branches.
+
+If you want to create a new branch to retain commits you create, use:
+  git switch -c <new-branch-name>
+```
+
+**Key Lesson:**
+
+Commits need to be on a named branch to be safe. A detached HEAD is only for temporary inspection, never for creating new work.
+
+---
+
+### Q6.1: Garbage Collection Algorithm for Unreachable Objects
+
+**Answer:**
+
+Over time, the `.pes/objects/` directory accumulates objects that are no longer reachable from any branch. These "orphaned" objects waste space and should be deleted. Here's the algorithm:
+
+**Mark-and-Sweep Algorithm:**
+
+```
+MARK PHASE (find all reachable objects):
+─────────────────────────────────────────
+
+1. Initialize: empty set of "reachable" hashes
+
+2. For each branch in .pes/refs/heads/:
+     Read commit hash from branch file
+     queue.push(commit_hash)
+     
+3. While queue not empty:
+     object_hash = queue.pop()
+     If already marked as reachable: continue
+     
+     Mark object_hash as REACHABLE
+     
+     Load object: object_read(object_hash, ...)
+     
+     If object is COMMIT:
+       - Extract parent hash → queue.push(parent)
+       - Extract tree hash → queue.push(tree)
+     
+     If object is TREE:
+       - For each entry in tree:
+           If entry is blob: mark as reachable
+           If entry is subtree: queue.push(subtree_hash)
+     
+     If object is BLOB:
+       - Just mark (no children)
+
+SWEEP PHASE (delete unreachable):
+────────────────────────────────
+
+For each file in .pes/objects/XX/YYYYYY...:
+  Extract hash from filename
+  If hash NOT in reachable set:
+    Delete file
+  Else:
+    Keep file
+```
+
+**Data Structures for Efficiency:**
+
+```c
+// Option 1: Hash set (most efficient)
 typedef struct {
-    char hex[65];  // 64-char hash + null
+    char hex[65];      // "abcd1234..." (64 chars)
     int reachable;
 } ObjectRecord;
 
-// Or: hash_set of hex strings
+HashSet* reachable = hashset_create();
+
+// Mark phase:
+hashset_insert(reachable, commit_hex);
+hashset_insert(reachable, tree_hex);
+hashset_insert(reachable, blob_hex);
+
+// Sweep phase:
+for_each_object(obj_hex) {
+    if (!hashset_contains(reachable, obj_hex)) {
+        unlink(object_path(obj_hex));
+    }
+}
 ```
 
-**For large repos (100,000 commits, 50 branches):**
+**Complexity Analysis for 100K commits + 50 branches:**
 
-Estimated object count:
-- 50 branches × 100,000 commits average = 5 million references
-- Each commit → 1 tree object + multiple blobs
-- Estimate: 10-50 million objects
+```
+Repository statistics:
+- Commits: 100,000
+- Branches: 50
+- Average commits per branch: 100,000 / 50 = 2,000
+
+Object count estimate:
+- Each commit references 1 tree
+- Each tree might reference multiple blobs
+- Typical ratios:
+  * Commits: 100,000
+  * Trees: 100,000 (1 per commit)
+  * Blobs: 5-50 million (depends on files and history)
+
+Total objects: ~10-50 million
 
 Algorithm complexity:
-- Mark phase: O(commits + objects) = O(N) where N = total objects
-- Sweep phase: O(N)
-- Space: O(reachable objects) for the hash set
+- Mark phase: O(C + T + B) = O(N) where N = total objects
+  * Visit each commit once (100K)
+  * Visit each tree once (100K)  
+  * Visit each blob once (millions)
+- Sweep phase: O(D) where D = directories checked
+- Total: O(N) = O(50 million) objects to process
 
-**Optimization:**
-- Use bloom filters for fast negative lookups
-- Parallel marking (thread-safe)
-- Incremental GC (mark only since last GC)
+Time estimate:
+- Mark: ~1-5 seconds (hash operations)
+- Sweep: ~5-10 seconds (filesystem iteration)
+- Total: ~10-15 seconds for large repo
+```
 
-**Estimate for 100K commits:**
-- 5 million reachable objects
-- 10-100 million total objects (depends on branching)
-- GC would reclaim 50-90% of space in well-pruned repos
+**Optimization Strategies:**
+
+```
+1. Bloom Filter Optimization:
+   - Use bloom filter for quick "definitely not reachable" check
+   - False positives (must keep object): safe
+   - False negatives (might delete reachable): ERROR
+   - ~1-2MB memory, 99.9% accuracy
+
+2. Parallel Marking:
+   - Thread-safe queue for concurrent marking
+   - Multiple threads traverse different branches
+   - Reduces time by 4x on 4-core CPU
+
+3. Incremental GC:
+   - Only mark commits created since last GC
+   - Keep persistent "reachable" snapshot
+   - Merge new reachable objects with previous set
+   - Much faster for frequent GC
+
+4. Pack Files (advanced):
+   - Compress many objects into one "pack" file
+   - Only delete old pack after new pack verified
+   - Atomic switching prevents orphaning
+```
+
+**Space Recovery Estimate:**
+
+```
+In well-maintained repositories:
+- 50-90% of objects are reachable
+- Detached/orphaned: 10-50%
+
+For 50 million objects:
+- Reachable: 40-45 million objects
+- Deletable: 5-10 million objects
+- Space freed: 50-100 GB (at ~10KB per object)
+```
 
 ---
 
-### Q6.2: Race condition in concurrent GC and commits
+### Q6.2: Race Condition Between Concurrent GC and Commits
 
 **Answer:**
 
-**Race condition scenario:**
+Running garbage collection (GC) while commits are happening can lead to catastrophic data loss. Here's the race condition:
+
+**The Disaster Scenario:**
 
 ```
 Timeline:
-T1: GC marks all currently reachable objects
-T2: Commit C starts, computes tree hash T1
-T3: GC sweeps, deletes unreachable objects
-T4: GC deletes object that tree T1 references (if T1 was computed but not written yet!)
-T5: Commit tries to write tree T1 → MISSING OBJECT ERROR
-
-The tree T1 became unreachable between computation and GC sweep!
+T1: GC starts, begins MARK phase
+T2:   GC reads all branch refs
+T3:   GC marks: commits C1, C2, C3, trees T1, T2, T3, blobs B1-B10
+T4:     Meanwhile, COMMIT thread starts
+T5:       Commit thread reads index
+T6:       Commit thread calls tree_from_index()
+T7:         Generates new tree T4 hash
+T8:         T4 hash NOT in reachable set! (computed after mark phase)
+T9:   GC enters SWEEP phase
+T10:    GC scans objects and deletes unreachable
+T11:    GC deletes object T4! ← RACE CONDITION! 💥
+T12:      Meanwhile, commit thread tries to write T4
+T13:      object_write() → object already exists check
+T14:      Tries to read T4 from disk... GONE! 
+T15:      object_read(T4) fails → ERROR
+T16:      Commit fails → data loss
 ```
 
-**Detailed race condition:**
-
-```
-GC Thread:                          Commit Thread:
-1. Enumerate objects
-2. Mark phase starts
-3. Reads HEAD (C5)
-4. Follows parent chain (C4→C3→...)
-5.                                  Write index_add(file)
-6. Finishes mark phase              
-7. Sweep phase: delete unmarked
-8.                                  tree_from_index() computes tree T
-9.                                  T hash not in reachable set yet!
-10. Deletes object T (WHOOPS!)
-11.                                 object_write(commit) fails!
-```
-
-**How Git avoids this:**
-
-1. **Lock files:** GC acquires a write lock
-   - While GC runs, prevents commits from modifying `.pes/`
-   - commits must wait for GC to complete
-
-2. **Safe GC window:** Only run GC when no commits are in progress
-   - Check for lock files before starting
-   - Write `.pes/gc.lock` during GC
-
-3. **Pack files:** Git uses pack files (compressed object collections)
-   - Only delete from pack after new pack is written
-   - Atomic switching prevents orphaning
-
-4. **Better approach - Refcounting:**
-   - Track which commits actively reference each object
-   - Only delete when refcount reaches zero
-   - More complex but allows concurrent GC
-
-**For this lab:**
-- Simple approach: Lock-based GC
-- Acquire `.pes/gc.lock` before marking
-- If lock exists, commits wait or skip GC check
-- Delete lock after sweep phase
+**Detailed Code Perspective:**
 
 ```c
-// Pseudocode
-int gc() {
-    // Acquire lock
-    fd = open(".pes/gc.lock", O_CREATE | O_EXCL);
-    if (fd < 0) return -1;  // GC already running
+// GC Thread
+void garbage_collect() {
+    HashSet* reachable = hashset_create();
     
-    // ... mark and sweep ...
+    // Mark phase
+    for_each_branch() {
+        hashset_insert(reachable, branch->commit_hash);  // T2-T3
+    }
+    mark_reachable(reachable);  // T3: marks C1,C2,C3,T1,T2,T3
     
-    // Release lock
+    // Sweep phase
+    for_each_object(obj_hash) {
+        if (!hashset_contains(reachable, obj_hash)) {
+            unlink(get_object_path(obj_hash));  // T11: DELETES!
+        }
+    }
+}
+
+// Commit Thread
+void commit_create(const char* message) {
+    // ... reads index ...
+    
+    // T6-T7: Build tree from index
+    ObjectID tree_id;
+    tree_from_index(&tree_id);  // Computes new tree hash
+    // tree_id NOT in GC's reachable set!
+    
+    // T12-T15: Try to write tree
+    object_write(OBJ_TREE, tree_data, tree_len, &tree_id);
+    // This tries to read existing object to deduplicate
+    // But GC deleted it! ✗
+}
+```
+
+**Git's Solution 1: Locking**
+
+```c
+// Atomic lock approach
+
+int try_acquire_gc_lock() {
+    return open(".pes/gc.lock", O_CREAT | O_EXCL, 0644);
+    // Fails if lock already exists (O_EXCL)
+}
+
+void release_gc_lock() {
     unlink(".pes/gc.lock");
 }
 
-// In commit_create:
-if (check_gc_running()) {
-    wait_for_gc();  // Block until .pes/gc.lock removed
+// In garbage_collect():
+if (try_acquire_gc_lock() < 0) {
+    fprintf(stderr, "GC already running, skipping\n");
+    return -1;
+}
+// ... do GC ...
+release_gc_lock();
+
+// In commit_create():
+while (file_exists(".pes/gc.lock")) {
+    usleep(10000);  // Wait 10ms, retry
+    if (timeout_reached()) {
+        fprintf(stderr, "GC timeout, proceeding anyway\n");
+        break;
+    }
+}
+// Now safe to commit
+```
+
+**Git's Solution 2: Safe Windows**
+
+```
+Strategy: Only GC when no commits in progress
+
+Implementation:
+- GC explicitly locks repository
+- Commits check for GC lock and wait
+- Prevents overlapping execution
+
+Timeline becomes:
+T1: Commit tries to start
+T2:   Checks for .pes/gc.lock
+T3:   Found! Wait...
+T4: GC acquires lock
+T5: GC does mark and sweep
+T6: GC releases lock
+T7: Commit wakes up, continues
+T8: Commit completes safely
+```
+
+**Git's Solution 3: Pack Files (advanced)**
+
+```
+Instead of deleting individual objects:
+
+1. Mark + create NEW pack file of reachable objects
+2. Write new pack file completely
+3. Atomically rename: old_pack → old_pack.bak
+4. Switch refs from old_pack to new_pack
+5. After N days, delete old_pack.bak
+
+Advantages:
+- Atomic switching prevents orphaning
+- Can rollback if new_pack is corrupt
+- Multiple pack files allow incremental GC
+```
+
+**Better Solution 4: Refcounting**
+
+```c
+// Track references to each object
+
+typedef struct {
+    char hex[65];
+    int ref_count;
+} ObjectRef;
+
+// When an object is referenced by commit/tree:
+object_incref(obj_id);  // ref_count++
+
+// When a commit is deleted:
+object_decref(obj_id);  // ref_count--
+if (ref_count == 0) {
+    unlink(get_object_path(obj_id));
+}
+
+Advantages:
+- Concurrent GC and commits work safely
+- No locking needed
+- Immediate cleanup of unreachable objects
+
+Disadvantages:
+- Complex to implement correctly
+- Must track all references precisely
+- Race conditions if ref_count modified concurrently
+```
+
+**Recommended Implementation (for this lab):**
+
+Use **Solution 1 (Locking)** - simple and effective:
+
+```c
+// In commit.c
+int commit_create(...) {
+    // Wait for GC to complete
+    for (int i = 0; i < 100; i++) {
+        if (!file_exists(".pes/gc.lock")) {
+            break;  // Safe to proceed
+        }
+        usleep(10000);  // 10ms
+    }
+    
+    // Proceed with commit...
+    // Safe because GC won't run while we're here
+}
+
+// In gc.c (future phase)
+int garbage_collect() {
+    // Acquire exclusive lock
+    int lock_fd = open(".pes/gc.lock", O_CREAT | O_EXCL);
+    if (lock_fd < 0) {
+        // GC already running
+        return -1;
+    }
+    
+    // ... mark and sweep ...
+    
+    close(lock_fd);
+    unlink(".pes/gc.lock");
+    return 0;
 }
 ```
+
+**Key Insight:**
+
+The race condition exists because:
+1. Mark phase captures state at T2
+2. But T7-T8 creates new objects after mark phase
+3. T8-T10 overlap → objects created but never marked
+4. T11 deletes objects created by T7
+
+Lock prevents this by ensuring mark phase sees ALL objects being created.
 
 ---
 
