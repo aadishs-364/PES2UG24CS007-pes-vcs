@@ -94,9 +94,93 @@ int object_exists(const ObjectID *id) {
 //
 // Returns 0 on success, -1 on error.
 int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out) {
-    // TODO: Implement
-    (void)type; (void)data; (void)len; (void)id_out;
-    return -1;
+    // Step 1: Determine type string
+    const char *type_str;
+    switch (type) {
+        case OBJ_BLOB: type_str = "blob"; break;
+        case OBJ_TREE: type_str = "tree"; break;
+        case OBJ_COMMIT: type_str = "commit"; break;
+        default: return -1;
+    }
+
+    // Step 1: Build header and full object
+    char header[128];
+    int header_len = snprintf(header, sizeof(header), "%s %zu", type_str, len);
+    if (header_len < 0 || header_len >= (int)sizeof(header)) return -1;
+
+    // Allocate space for full object: header + \0 + data
+    size_t full_len = header_len + 1 + len;
+    unsigned char *full_obj = (unsigned char *)malloc(full_len);
+    if (!full_obj) return -1;
+
+    memcpy(full_obj, header, header_len);
+    full_obj[header_len] = '\0';
+    if (len > 0) {
+        memcpy(full_obj + header_len + 1, data, len);
+    }
+
+    // Step 2: Compute SHA-256 hash of FULL object
+    compute_hash(full_obj, full_len, id_out);
+
+    // Step 3: Check if object already exists (deduplication)
+    if (object_exists(id_out)) {
+        free(full_obj);
+        return 0;
+    }
+
+    // Step 4: Create shard directory
+    char hex[HASH_HEX_SIZE + 1];
+    hash_to_hex(id_out, hex);
+    char shard_dir[512];
+    snprintf(shard_dir, sizeof(shard_dir), "%s/%.2s", OBJECTS_DIR, hex);
+    mkdir(shard_dir, 0755);  // Safe even if exists
+
+    // Step 5: Write to temporary file
+    char temp_path[512];
+    snprintf(temp_path, sizeof(temp_path), "%s/tmp_XXXXXX", shard_dir);
+    
+    int temp_fd = mkstemp(temp_path);
+    if (temp_fd < 0) {
+        free(full_obj);
+        return -1;
+    }
+
+    // Write full object to temp file
+    ssize_t written = write(temp_fd, full_obj, full_len);
+    if (written != (ssize_t)full_len) {
+        close(temp_fd);
+        unlink(temp_path);
+        free(full_obj);
+        return -1;
+    }
+
+    // Step 6: fsync() temp file
+    if (fsync(temp_fd) < 0) {
+        close(temp_fd);
+        unlink(temp_path);
+        free(full_obj);
+        return -1;
+    }
+    close(temp_fd);
+
+    // Step 7: Rename to final path (atomic on POSIX)
+    char final_path[512];
+    object_path(id_out, final_path, sizeof(final_path));
+    if (rename(temp_path, final_path) < 0) {
+        unlink(temp_path);
+        free(full_obj);
+        return -1;
+    }
+
+    // Step 8: fsync() shard directory for durability
+    int dir_fd = open(shard_dir, O_RDONLY);
+    if (dir_fd >= 0) {
+        fsync(dir_fd);
+        close(dir_fd);
+    }
+
+    free(full_obj);
+    return 0;
 }
 
 // Read an object from the store.
@@ -122,7 +206,94 @@ int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out
 // The caller is responsible for calling free(*data_out).
 // Returns 0 on success, -1 on error (file not found, corrupt, etc.).
 int object_read(const ObjectID *id, ObjectType *type_out, void **data_out, size_t *len_out) {
-    // TODO: Implement
-    (void)id; (void)type_out; (void)data_out; (void)len_out;
-    return -1;
+    // Step 1: Build file path from hash
+    char path[512];
+    object_path(id, path, sizeof(path));
+
+    // Step 2: Open and read entire file
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+
+    // Read all file content
+    unsigned char *buf = NULL;
+    size_t capacity = 0;
+    size_t size = 0;
+    const size_t CHUNK = 4096;
+
+    while (1) {
+        if (size + CHUNK > capacity) {
+            capacity = (capacity == 0) ? CHUNK : capacity * 2;
+            unsigned char *new_buf = (unsigned char *)realloc(buf, capacity);
+            if (!new_buf) {
+                free(buf);
+                fclose(f);
+                return -1;
+            }
+            buf = new_buf;
+        }
+
+        size_t n = fread(buf + size, 1, CHUNK, f);
+        size += n;
+        if (n < CHUNK) break;
+    }
+    fclose(f);
+
+    if (size == 0) {
+        free(buf);
+        return -1;
+    }
+
+    // Step 3: Find null terminator and parse header
+    unsigned char *null_pos = (unsigned char *)memchr(buf, '\0', size);
+    if (!null_pos) {
+        free(buf);
+        return -1;
+    }
+
+    int header_len = null_pos - buf;
+    const unsigned char *data_ptr = null_pos + 1;
+    size_t data_len = size - header_len - 1;
+
+    // Parse header: "blob 16", "tree 42", etc
+    char type_str[32];
+    size_t parsed_size;
+    if (sscanf((char *)buf, "%31s %zu", type_str, &parsed_size) != 2) {
+        free(buf);
+        return -1;
+    }
+
+    // Convert type string to ObjectType enum
+    if (strcmp(type_str, "blob") == 0) {
+        *type_out = OBJ_BLOB;
+    } else if (strcmp(type_str, "tree") == 0) {
+        *type_out = OBJ_TREE;
+    } else if (strcmp(type_str, "commit") == 0) {
+        *type_out = OBJ_COMMIT;
+    } else {
+        free(buf);
+        return -1;
+    }
+
+    // Step 4: Verify integrity by recomputing hash
+    ObjectID computed_id;
+    compute_hash(buf, size, &computed_id);
+    if (memcmp(computed_id.hash, id->hash, HASH_SIZE) != 0) {
+        free(buf);
+        return -1;  // Hash mismatch - data is corrupted
+    }
+
+    // Step 5: Allocate and copy data portion
+    void *data_copy = malloc(data_len);
+    if (!data_copy) {
+        free(buf);
+        return -1;
+    }
+    memcpy(data_copy, data_ptr, data_len);
+
+    // Step 6: Set output parameters
+    *data_out = data_copy;
+    *len_out = data_len;
+
+    free(buf);
+    return 0;
 }
